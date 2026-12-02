@@ -471,6 +471,92 @@ impl Vault {
         self.index_of(&rel).context("nota criada não apareceu no índice")
     }
 
+    /// Renomeia/move a nota e reescreve todos os `[[links]]` que apontavam pra ela
+    /// (o `alwaysUpdateLinks` do Obsidian). `new_rel` é relativo à raiz, com ou sem `.md`.
+    /// Retorna `(caminho_novo, quantas outras notas tiveram links atualizados)`.
+    pub fn rename_note(&mut self, idx: usize, new_rel: &str) -> Result<(String, usize)> {
+        self.ensure_writable()?;
+        let new_rel = new_rel.trim().trim_matches('/').replace('\\', "/");
+        let new_rel = if new_rel.to_lowercase().ends_with(".md") { new_rel } else { format!("{new_rel}.md") };
+        let stem = Path::new(&new_rel).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        if stem.is_empty() || new_rel.split('/').any(|p| p.is_empty() || p == "." || p == "..") {
+            bail!("caminho inválido: {new_rel:?}");
+        }
+        if stem.contains([':', '*', '?', '"', '<', '>', '|', '#', '^', '[', ']']) {
+            bail!("o nome não pode ter : * ? \" < > | # ^ [ ]");
+        }
+        let old_rel = self.notes[idx].rel.clone();
+        if new_rel == old_rel {
+            return Ok((new_rel, 0));
+        }
+        let new_path = self.abs_path(&new_rel);
+        // o mesmo arquivo com outra caixa (Nota -> nota) é permitido
+        if new_path.exists() && new_rel.to_lowercase() != old_rel.to_lowercase() {
+            bail!("já existe {new_rel}");
+        }
+
+        // 1) acha, ANTES de mover, todo link que resolve pra esta nota
+        let mut edits: Vec<(usize, Vec<Link>)> = Vec::new();
+        for (i, n) in self.notes.iter().enumerate() {
+            let hits: Vec<Link> = n
+                .links
+                .iter()
+                .filter(|l| !l.target.is_empty() && self.resolve(&l.target, Some(i)) == Some(idx))
+                .cloned()
+                .collect();
+            if !hits.is_empty() {
+                edits.push((i, hits));
+            }
+        }
+
+        // 2) move o arquivo
+        if let Some(parent) = new_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::rename(self.abs_path(&old_rel), &new_path)
+            .with_context(|| format!("movendo {old_rel} para {new_rel}"))?;
+
+        // 3) texto novo do alvo: só o nome se ele for único no vault; senão o caminho
+        let name_taken = self
+            .notes
+            .iter()
+            .enumerate()
+            .any(|(i, n)| i != idx && n.name.to_lowercase() == stem.to_lowercase());
+        let path_target = new_rel.strip_suffix(".md").unwrap_or(&new_rel).to_string();
+
+        // 4) reescreve as notas que linkavam
+        let mut updated = 0;
+        for (i, links) in edits {
+            let mut content = self.notes[i].content.clone();
+            let mut sorted = links;
+            sorted.sort_by_key(|l| std::cmp::Reverse(l.span.start));
+            for l in sorted {
+                let target = if name_taken || l.target.contains('/') { &path_target } else { &stem };
+                let mut s = String::from(if l.embed { "![[" } else { "[[" });
+                s.push_str(target);
+                if let Some(h) = &l.heading {
+                    s.push('#');
+                    s.push_str(h);
+                }
+                if let Some(a) = &l.alias {
+                    s.push('|');
+                    s.push_str(a);
+                }
+                s.push_str("]]");
+                content.replace_range(l.span.clone(), &s);
+            }
+            // a própria nota (link pra si mesma) agora mora no caminho novo
+            let path = if i == idx { new_path.clone() } else { self.abs_path(&self.notes[i].rel) };
+            write_atomic(&path, &content)?;
+            if i != idx {
+                updated += 1;
+            }
+        }
+
+        self.rescan()?;
+        Ok((new_rel, updated))
+    }
+
     /// Manda a nota pra `.trash/` do vault (igual à opção padrão do Obsidian).
     pub fn trash_note(&mut self, idx: usize) -> Result<()> {
         self.ensure_writable()?;
@@ -562,6 +648,34 @@ mod tests {
         assert!(v.backlinks(a).contains(&dn));
         let out = v.outgoing(dn);
         assert_eq!(out.len(), 3); // A, B, Nada
+    }
+
+    #[test]
+    fn renomear_atualiza_links() {
+        let (d, mut v) = vault_de_teste();
+        // A tem [[B]] (resolve pra B.md da raiz) e [[Sub/C|cê]]
+        fs::write(d.0.join("E.md"), "ver ![[B#Topo|bê]] e [[b]]").unwrap();
+        v.rescan().unwrap();
+        let b = v.index_of("B.md").unwrap();
+        let (rel, n) = v.rename_note(b, "Novo/Bê novo").unwrap();
+        assert_eq!(rel, "Novo/Bê novo.md");
+        assert_eq!(n, 2); // A e E
+        assert!(d.0.join("Novo/Bê novo.md").exists());
+        assert!(!d.0.join("B.md").exists());
+        let a = fs::read_to_string(d.0.join("A.md")).unwrap();
+        assert!(a.contains("[[Bê novo]]"), "{a}");
+        let e = fs::read_to_string(d.0.join("E.md")).unwrap();
+        assert_eq!(e, "ver ![[Bê novo#Topo|bê]] e [[Bê novo]]");
+        // Sub/C linka "A", que não foi renomeada: intacta
+        assert_eq!(fs::read_to_string(d.0.join("Sub/C.md")).unwrap(), "volta pra [[A]]");
+
+        // renomear pra um nome que já existe em outra pasta usa o caminho
+        let c = v.index_of("Sub/C.md").unwrap();
+        v.rename_note(c, "Sub/B").unwrap_err(); // Sub/B.md já existe
+        let a_idx = v.index_of("A.md").unwrap();
+        v.rename_note(a_idx, "Outra/B").unwrap(); // existe B em Sub -> link por caminho
+        let c_txt = fs::read_to_string(d.0.join("Sub/C.md")).unwrap();
+        assert_eq!(c_txt, "volta pra [[Outra/B]]");
     }
 
     #[test]

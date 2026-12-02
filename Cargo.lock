@@ -2344,6 +2344,7 @@ dependencies = [
  "egui",
  "egui_commonmark",
  "fuzzy-matcher",
+ "regex",
  "rfd",
  "rustsidian-core",
 ]

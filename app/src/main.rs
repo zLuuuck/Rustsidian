@@ -7,6 +7,8 @@
 //! Sem pasta, usa a última aberta (~/.config/rustsidian/config.txt) ou pergunta.
 
 mod app;
+mod fonts;
+mod highlight;
 
 use std::fs;
 use std::path::PathBuf;
@@ -19,7 +21,9 @@ use rustsidian_core::Vault;
 #[derive(Default, Clone)]
 pub struct Config {
     pub vault: Option<PathBuf>,
-    pub last_note: Option<String>,
+    /// Notas abertas nas abas (caminho relativo ao vault), na ordem.
+    pub tabs: Vec<String>,
+    pub active: usize,
 }
 
 impl Config {
@@ -37,8 +41,10 @@ impl Config {
             for line in text.lines() {
                 if let Some(v) = line.strip_prefix("vault=") {
                     cfg.vault = Some(PathBuf::from(v));
-                } else if let Some(v) = line.strip_prefix("last=") {
-                    cfg.last_note = Some(v.to_string());
+                } else if let Some(v) = line.strip_prefix("tab=").or_else(|| line.strip_prefix("last=")) {
+                    cfg.tabs.push(v.to_string());
+                } else if let Some(v) = line.strip_prefix("active=") {
+                    cfg.active = v.parse().unwrap_or(0);
                 }
             }
         }
@@ -54,9 +60,10 @@ impl Config {
         if let Some(v) = &self.vault {
             out.push_str(&format!("vault={}\n", v.display()));
         }
-        if let Some(l) = &self.last_note {
-            out.push_str(&format!("last={l}\n"));
+        for t in &self.tabs {
+            out.push_str(&format!("tab={t}\n"));
         }
+        out.push_str(&format!("active={}\n", self.active));
         let _ = fs::write(path, out);
     }
 }
@@ -113,7 +120,8 @@ fn main() -> Result<()> {
     let vault_path = vault_path.canonicalize().unwrap_or(vault_path);
     if config.vault.as_ref() != Some(&vault_path) {
         config.vault = Some(vault_path.clone());
-        config.last_note = None;
+        config.tabs.clear();
+        config.active = 0;
         config.save();
     }
 
