@@ -1,0 +1,18 @@
+[package]
+name = "rustsidian"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Editor de notas Markdown leve, compatível com vaults do Obsidian"
+
+[dependencies]
+anyhow = "1.0.105"
+# glow (OpenGL) em vez do wgpu padrão: inicia mais rápido e usa menos memória.
+eframe = { version = "0.38.0", default-features = false, features = [
+    "glow", "default_fonts", "wayland", "x11", "clipboard", "links",
+] }
+egui = { version = "0.38.0", features = ["monochrome_emoji_fonts"] }
+egui_commonmark = "0.27.0"
+fuzzy-matcher = "0.3.7"
+rfd = "0.18.0"
+rustsidian-core = { version = "0.1.0", path = "../core" }
